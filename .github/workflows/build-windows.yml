@@ -1,0 +1,70 @@
+name: Build Windows DLL
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+env:
+  SOLUTION: delusional.sln
+  CONFIGURATION: Release
+  PLATFORM: x86
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Install exact upstream libraries
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'libs.zip'
+          Invoke-WebRequest 'https://github.com/remelt/delusional-fix/releases/download/libs/libs.zip' -OutFile $archive
+          Expand-Archive $archive -DestinationPath (Join-Path $env:RUNNER_TEMP 'libs') -Force
+          $freetypeDir = Join-Path $PWD 'includes\imgui\freetype\lib'
+          $directxDir = Join-Path $PWD 'includes\june2010\lib'
+          New-Item -ItemType Directory -Force -Path $freetypeDir, $directxDir | Out-Null
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'libs\freetype.lib') (Join-Path $freetypeDir 'freetype.lib') -Force
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'libs\d3dx9.lib') (Join-Path $directxDir 'd3dx9.lib') -Force
+
+      - name: Build Release x86
+        shell: pwsh
+        run: |
+          msbuild "$env:SOLUTION" /m /p:Configuration="$env:CONFIGURATION" /p:Platform="$env:PLATFORM" /v:minimal
+
+      - name: Locate DLL
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Path . -Filter *.dll -Recurse -File |
+            Where-Object { $_.FullName -notmatch '\\build-mingw\\' } |
+            Select-Object -First 1
+          if (-not $dll) {
+            Write-Error 'Nenhuma DLL foi produzida pelo build.'
+          }
+          "DLL_PATH=$($dll.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "DLL encontrada: $($dll.FullName)"
+
+      - name: Validate PE architecture
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes($env:DLL_PATH)
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            Write-Error 'O artefato encontrado não possui assinatura PE válida.'
+          }
+          Write-Host 'Assinatura PE válida.'
+
+      - name: Upload DLL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: delusional-release-x86
+          path: ${{ env.DLL_PATH }}
+          if-no-files-found: error
