@@ -1632,342 +1632,89 @@ void features::movement::fake_backwards(c_usercmd* cmd)
 
 void features::movement::auto_align(c_usercmd* cmd)
 {
-	if (!g::local || !g::local->is_alive()) {
-		m_autoalign_data.reset();
-
+	if (!g::local || !g::local->is_alive())
 		return;
-	}
 
-	if (const auto move_type = g::local->move_type(); move_type == movetype_ladder || move_type == movetype_noclip || move_type == movetype_fly || move_type == movetype_observer) {
-		m_autoalign_data.reset();
-
+	const auto move_type = g::local->move_type();
+	if (move_type == movetype_ladder || move_type == movetype_noclip || move_type == movetype_fly || move_type == movetype_observer)
 		return;
-	}
 
-	if (!c::movement::auto_align || m_fireman_data.is_ladder || prediction_backup::flags & fl_onground) {
-		m_autoalign_data.reset();
-
+	if (!c::movement::auto_align || m_fireman_data.is_ladder || (prediction_backup::flags & fl_onground))
 		return;
-	}
 
-	if (c::movement::air_stuck && menu::checkkey(c::movement::air_stuck_key, c::movement::air_stuck_key_s)) {
-		m_autoalign_data.reset();
-
+	// Match the reference implementation: align only when airborne and moving.
+	if (g::local->velocity().length_2d() < 5.f || m_pixelsurf_data.m_predicted_succesful)
 		return;
-	}
 
-	const static float max_radias { m_pi * 2.f };
-	const static float step { max_radias / 16.f };
+	static const float max_forward_speed = interfaces::console->get_convar("cl_forwardspeed")->get_float();
+	static const float max_side_speed = interfaces::console->get_convar("cl_sidespeed")->get_float();
+	constexpr float distance_until_adjust = 0.03125f;
+	constexpr float error_margin = 0.01f;
 
-	const vec3_t start_pos = g::local->abs_origin();
-	const auto mins = g::local->collideable()->mins();
-	const auto maxs = g::local->collideable()->maxs();
+	const vec3_t origin = g::local->abs_origin();
+	const vec3_t mins = g::local->collideable()->mins();
+	const vec3_t maxs = g::local->collideable()->maxs();
+	const float align_trace_additive = error_margin + maxs.x;
 
-	trace_world_only fil;
-	trace_t trace;
+	auto rotate_movement = [&](const vec3_t& angle, float speed) {
+		const float rotation = deg2rad(cmd->view_angles.y - angle.y);
+		cmd->forward_move = std::cos(rotation) * speed;
+		cmd->side_move = std::sin(rotation) * speed;
+	};
 
-	vec3_t save_start_pos = { };
-	vec3_t save_end_pos = { };
-	float saved_cos = 0.f;
-	float saved_sin = 0.f;
+	auto get_colliding_wall = [&](trace_t& out_trace) {
+		if (max_forward_speed <= 0.f || max_side_speed <= 0.f)
+			return false;
 
-	m_autoalign_data.wall_detected = false;
+		const float forward = cmd->forward_move / max_forward_speed;
+		const float side = cmd->side_move / max_side_speed;
+		vec3_t view_forward, view_right;
+		math::angle_vectors_alternative(cmd->view_angles, &view_forward, &view_right, nullptr);
 
-	for (float a = m_autoalign_data.start_circle; a < max_radias; a += step) {
-		vec3_t end_pos;
-		end_pos.x = cos(a) + start_pos.x;
-		end_pos.y = sin(a) + start_pos.y;
-		end_pos.z = start_pos.z;
-		saved_cos = cos(a) * 64.f;
-		saved_sin = sin(a) * 64.f;
+		const vec3_t wish_dir{
+			view_forward.x * forward + view_right.x * side,
+			view_forward.y * forward + view_right.y * side,
+			0.f
+		};
+		const vec3_t direct_dir{
+			std::round(wish_dir.x), std::round(wish_dir.y), 0.f
+		};
+
+		if (direct_dir.x == 0.f && direct_dir.y == 0.f)
+			return false;
+
+		const float trace_additive = distance_until_adjust + error_margin + maxs.x;
+		const vec3_t trace_end = origin + vec3_t(trace_additive * direct_dir.x, trace_additive * direct_dir.y, 0.f);
+		trace_filter_skip_one_entity filter(g::local);
+
+		// Do not adjust when the player is already flush with the wall, or on a slope.
+		trace_t aligned_trace{};
+		const vec3_t aligned_end = origin + vec3_t(align_trace_additive * direct_dir.x, align_trace_additive * direct_dir.y, 0.f);
+		ray_t aligned_ray;
+		aligned_ray.initialize(origin, aligned_end);
+		interfaces::trace_ray->trace_ray(aligned_ray, MASK_PLAYERSOLID, &filter, &aligned_trace);
+		if (aligned_trace.flFraction < 1.f || aligned_trace.plane.normal.z != 0.f)
+			return false;
+
+		trace_t trace{};
 		ray_t ray;
-		ray.initialize(start_pos, end_pos, mins, maxs);
+		ray.initialize(origin, trace_end);
+		interfaces::trace_ray->trace_ray(ray, MASK_PLAYERSOLID, &filter, &trace);
+		if (trace.plane.normal.z != 0.f || trace.flFraction == 1.f)
+			return false;
 
-		// traceraying the whole circle around us trying to find a wall
-		interfaces::trace_ray->trace_ray(ray, MASK_PLAYERSOLID, &fil, &trace);
+		out_trace = trace;
+		return true;
+	};
 
-		if (trace.flFraction != 1.f && trace.plane.normal.z == 0.f) {
-			save_start_pos = start_pos;
-			save_end_pos = end_pos;
-
-			m_autoalign_data.wall_detected = true;
-			m_autoalign_data.start_circle = a;
-			break;
-		}
-	}
-	if (!m_autoalign_data.wall_detected) {
-		m_autoalign_data.start_circle = 0.f;
+	trace_t wall_trace{};
+	if (!get_colliding_wall(wall_trace))
 		return;
-	}
 
-	//this part is only needed to avoid being "pushed" to the wall while not strafing to the wall
-	vec3_t angles{ trace.plane.normal.x * -0.005f, trace.plane.normal.y * -0.005f, 0.f };
-	const vec3_t end_pos2 = start_pos + angles;
-	trace_t trace228;
-	ray_t ray228;
-	ray228.initialize(start_pos, end_pos2, mins, maxs);
-
-	interfaces::trace_ray->trace_ray(ray228, MASK_PLAYERSOLID, &fil, &trace228);
-
-	if (trace228.flFraction == 1.f) {
-		vec3_t to_wall = angles.to_angle();
-		to_wall.normalize();
-		vec3_t velo = g::local->velocity();
-		velo.z = 0.f;
-
-		if (velo.length_2d() > 0.f) {
-			vec3_t velo_ang = velo.to_angle();
-			vec3_t delta = velo_ang - to_wall;
-			delta.normalize();
-			// comparing our velocity with a vector towards the wall to see if we actually want to align
-			//u can do 90, but it will fail on some spots
-			if (fabsf(delta.y) > 92.5f) {
-				return;
-			}
-		}
-	}
-
-	vec3_t wall_angle = angles.to_angle();
-	wall_angle.normalize();
-
-	const vec3_t end_pos2_lb = vec3_t(save_start_pos.x, save_start_pos.y, trace.end.z) + vec3_t(saved_cos, saved_sin, 0.f);
-	float rotation = deg2rad(wall_angle.y - cmd->view_angles.y);
-	float cos_rot = cos(rotation);
-	float sin_rot = sin(rotation);
-
-	trace_t trace_2;
-	ray_t ray_2;
-	ray_2.initialize(vec3_t(save_start_pos.x, save_start_pos.y, trace.end.z), end_pos2_lb);
-
-	interfaces::trace_ray->trace_ray(ray_2, MASK_PLAYERSOLID, &fil, &trace_2);
-
-	bool detect = false;
-	{
-		c_usercmd* simulated_cmd = new c_usercmd(*cmd);
-
-		for (float multiplayer = 10.f; multiplayer < 100.f; multiplayer += 10.f) {
-			prediction::restore_ent_to_predicted_frame(interfaces::prediction->split->commands_predicted - 1);
-
-			float forwardmove = cos_rot * multiplayer;
-			float sidemove = -sin_rot * multiplayer;
-
-			simulated_cmd->forward_move = forwardmove;
-			simulated_cmd->side_move = sidemove;
-
-			prediction::begin(simulated_cmd);
-			prediction::end();
-
-			if (g::local->flags() & fl_onground || g::local->move_type() & movetype_ladder)
-				continue;
-
-			if (g::local->get_velocity().z == g::target_velocity_z) {
-				cmd->forward_move = forwardmove;
-				cmd->side_move = sidemove;
-				break;
-			}
-		}
-		delete simulated_cmd;
-	}
-
-	//part from PONIKO
-	if (!detect) {
-		c_usercmd* simulated_cmd = new c_usercmd(*cmd);
-
-		for (int i = 1; i <= 5; i++) {
-			// try different forward and sidemove variations to find one that alignes in 1 tick
-			prediction::restore_ent_to_predicted_frame(interfaces::prediction->split->commands_predicted - 1);
-
-			float forwardmove = cos_rot * i * 9;
-			float sidemove = -sin_rot * i * 9;
-
-			for (int seph = 0; seph < 2; seph++) {
-				simulated_cmd->forward_move = forwardmove;
-				simulated_cmd->side_move = sidemove;
-
-				prediction::begin(simulated_cmd);
-				prediction::end();
-
-				if (g::local->flags() & fl_onground || g::local->move_type() & movetype_ladder)
-					continue;
-
-				vec3_t start_pos2 = g::local->abs_origin();
-				const vec3_t end_pos3 = start_pos2 + angles;
-				trace_t trace3;
-				ray_t ray3;
-				ray3.initialize(start_pos2, end_pos3, mins, maxs);
-
-				interfaces::trace_ray->trace_ray(ray3, MASK_PLAYERSOLID, &fil, &trace3);
-
-				if (trace3.flFraction < 1.f) {
-					cmd->forward_move = forwardmove;
-					cmd->side_move = sidemove;
-					break;
-				}
-			}
-		}
-		delete simulated_cmd;
-	}
-
-	//added buttons as a condition to fix that "sticky" effect when using align
-	//TODO: RECODE ALL THIS SHIT
-	if (prediction_backup::velocity.z == g::target_velocity_z || (cmd->buttons & in_forward) || (cmd->buttons & in_back) || (cmd->buttons & in_moveleft) || (cmd->buttons & in_moveright)) {
-		vec3_t wishdir;
-
-		bool done = false;
-
-		if ((cmd->buttons & in_forward) && !(cmd->buttons & in_back) && !(cmd->buttons & in_moveleft) &&
-			!(cmd->buttons & in_moveright)) {
-			wishdir = { std::cos(deg2rad(cmd->view_angles.y)) * 128.f, std::sin(deg2rad(cmd->view_angles.y)) * 128.f, 0.f };
-			done = true;
-		}
-		if ((cmd->buttons & in_back) && !(cmd->buttons & in_forward) && !(cmd->buttons & in_moveleft) &&
-			!(cmd->buttons & in_moveright)) {
-			wishdir = { std::cos(deg2rad(cmd->view_angles.y + 180.f)) * 128.f, std::sin(deg2rad(cmd->view_angles.y + 180.f)) * 128.f,
-						0.f };
-			done = true;
-		}
-		if ((cmd->buttons & in_moveleft) && !(cmd->buttons & in_back) && !(cmd->buttons & in_forward) &&
-			!(cmd->buttons & in_moveright)) {
-			wishdir = { std::cos(deg2rad(cmd->view_angles.y + 90.f)) * 128.f, std::sin(deg2rad(cmd->view_angles.y + 90.f)) * 128.f,
-						0.f };
-			done = true;
-		}
-		if ((cmd->buttons & in_moveright) && !(cmd->buttons & in_back) && !(cmd->buttons & in_moveleft) &&
-			!(cmd->buttons & in_forward)) {
-			wishdir = { std::cos(deg2rad(cmd->view_angles.y - 90.f)) * 128.f, std::sin(deg2rad(cmd->view_angles.y - 90.f)) * 128.f,
-						0.f };
-			done = true;
-		}
-		if (done) {
-			trace_t trace_4;
-			vec3_t st = vec3_t(save_start_pos.x, save_start_pos.y, trace.end.z);
-			ray_t ray_4;
-			ray_4.initialize(st, st + wishdir);
-			interfaces::trace_ray->trace_ray(ray_4, MASK_PLAYERSOLID, &fil, &trace_4);
-			if (trace_4.flFraction < 1.f) {
-				int buttons_2 = cmd->buttons;
-				float forwardmove_2 = cmd->forward_move;
-				float sidemove_2 = cmd->side_move;
-				int i_backup_velo = g::local->get_velocity().length_2d();
-				bool do_surf_detected = false;
-
-				if (prediction_backup::velocity.z == g::target_velocity_z || g::local->velocity().z == g::target_velocity_z) {
-					if (prediction_backup::velocity.length_2d() != 0.f && g::local->velocity().length_2d() != 0.f) {
-
-						//better than og impl imO
-						for (int i = 450; i > 0; i -= 45) {
-							prediction::restore_ent_to_predicted_frame(interfaces::prediction->split->commands_predicted - 1);
-							if (buttons_2 & in_forward)
-								cmd->forward_move = i;
-							if (buttons_2 & in_back)
-								cmd->forward_move = -i;
-							if (buttons_2 & in_moveleft)
-								cmd->side_move = -i;
-							if (buttons_2 & in_moveright)
-								cmd->side_move = i;
-
-							prediction::begin(cmd);
-							prediction::end();
-
-							float zvelo = g::local->get_velocity().z;
-							if (zvelo == g::target_velocity_z) {
-								forwardmove_2 = cmd->forward_move;
-								sidemove_2 = cmd->side_move;
-								break;
-							}
-						}
-
-						int i_preed_velo = g::local->get_velocity().length_2d();
-
-						cmd->forward_move = forwardmove_2;
-						cmd->side_move = sidemove_2;
-
-						//finding the best angle to accelerate if not alr
-						//tbh u should run it be4 first prediction and then compare
-						std::vector< vec2_t > direction{ };
-						std::vector< float > max_speed{ };
-						if (difference(i_backup_velo, i_preed_velo) < 5) {
-							for (float angle = 15.f; angle < 30.f; angle += 5.f) {
-								prediction::restore_ent_to_predicted_frame(interfaces::prediction->split->commands_predicted - 1);
-								float mVel = hypotf(prediction_backup::velocity.x, prediction_backup::velocity.y);
-								float ideal = math::rad2deg(atanf(angle / mVel));
-								vec3_t dvelo = g::local->get_velocity();
-								dvelo.z = 0.f;
-								vec3_t velo_angle = dvelo.to_angle();
-								vec3_t delta =
-									velo_angle - vec3_t(trace.plane.normal.x * -1.f, trace.plane.normal.y * -1.f, 0.f).to_angle();
-								delta.normalize();
-								if (delta.y >= 0.f)
-									wall_angle.y += ideal;
-								else
-									wall_angle.y -= ideal;
-								float rotation2 = deg2rad(wall_angle.y - cmd->view_angles.y);
-								float cos_rot2 = cos(rotation2);
-								float sin_rot2 = sin(rotation2);
-								float forwardmove2 = cos_rot2 * 450.f;
-								float sidemove2 = -sin_rot2 * 450.f;
-								cmd->forward_move = forwardmove2;
-								cmd->side_move = sidemove2;
-								vec3_t b_velo = g::local->get_velocity();
-								prediction::begin(cmd);
-								prediction::end();
-								vec3_t p_velo = g::local->get_velocity();
-								if (b_velo.z == g::target_velocity_z && p_velo.z == g::target_velocity_z) {
-									if (p_velo.length_2d() > b_velo.length_2d()) {
-										direction.emplace_back(vec2_t(forwardmove2, sidemove2));
-										max_speed.emplace_back(p_velo.length_2d() - b_velo.length_2d());
-									}
-								}
-							}
-
-							//backup
-							cmd->forward_move = forwardmove_2;
-							cmd->side_move = sidemove_2;
-
-							//comapare
-							//can be done a lot better tho
-							float mxsp = 0;
-							int index_max_speed = -1;
-							for (int k = 0; k < max_speed.size(); k++) {
-								if (max_speed.at(k) > mxsp) {
-									index_max_speed = k;
-									mxsp = max_speed.at(k);
-								}
-							}
-							if (index_max_speed != -1) {
-								cmd->forward_move = direction.at(index_max_speed).x;
-								cmd->side_move = direction.at(index_max_speed).y;
-							}
-						}
-					}
-				}
-
-				if (difference(trace_4.end.x, trace_2.end.x) > 1.f && difference(trace_4.end.y, trace_2.end.y) > 1.f) {
-					if (cmd->forward_move < 0.f && cmd->buttons & in_forward)
-						cmd->forward_move = 450.f;
-					if (cmd->forward_move > 0.f && cmd->buttons & in_back)
-						cmd->forward_move = -450.f;
-					if (cmd->side_move < 0.f && cmd->buttons & in_moveright)
-						cmd->side_move = 450.f;
-					if (cmd->side_move > 0.f && cmd->buttons & in_moveleft)
-						cmd->side_move = -450.f;
-				}
-
-			}
-			else {
-				if (cmd->forward_move < 0.f && cmd->buttons & in_forward)
-					cmd->forward_move = 450.f;
-				if (cmd->forward_move > 0.f && cmd->buttons & in_back)
-					cmd->forward_move = -450.f;
-				if (cmd->side_move < 0.f && cmd->buttons & in_moveright)
-					cmd->side_move = 450.f;
-				if (cmd->side_move > 0.f && cmd->buttons & in_moveleft)
-					cmd->side_move = -450.f;
-			}
-		}
-	}
-
-	prediction::restore_ent_to_predicted_frame(interfaces::prediction->split->commands_predicted - 1);
+	// The reference flips the collision normal before deriving the strafe yaw.
+	const vec3_t wall_angle = (wall_trace.plane.normal * -1.f).to_angle();
+	const vec3_t strafe_angle(cmd->view_angles.x, wall_angle.y, cmd->view_angles.z);
+	rotate_movement(strafe_angle, 10.f);
 }
 
 void features::movement::pixel_surf_fix(c_usercmd* cmd)
